@@ -1,0 +1,13 @@
+"""5章「テイラー展開による局所線形化との違い」の数値例。 python taylor_example.py"""
+import numpy as np
+from scipy.integrate import solve_ivp
+
+mu, la = -0.05, -1.0
+f = lambda t, x: [mu * x[0], la * (x[1] - x[0] ** 2)]
+J = np.array([[mu, 0.0], [0.0, la]])            # 原点でのヤコビ行列（1次のテイラー展開）
+print("Jacobian eigenvalues at origin:", np.linalg.eigvals(J))
+for x0 in ([0.1, 0.05], [1.8, -1.0]):
+    true = solve_ivp(f, (0, 5), x0, rtol=1e-12, atol=1e-14).y[:, -1]
+    lin = np.array([x0[0] * np.exp(mu * 5), x0[1] * np.exp(la * 5)])
+    print(f"x0={x0}: x2(5) true {true[1]:.4f}, linearized {lin[1]:.4f}, "
+          f"rel. error of state {np.linalg.norm(lin - true) / np.linalg.norm(true):.3f}")
