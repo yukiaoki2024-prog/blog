@@ -1,0 +1,380 @@
+"""DMDによる異常検知（予測残差方式）
+
+ゆっくり変化する多チャンネルのアナログ信号（線虫の全脳カルシウムイメージングの
+ような信号）を想定している。
+
+考え方:
+  1. 正常とみなす基準期間のデータでDMDを当てはめる（モデルは固定する）。
+  2. そのモデルで horizon ステップ先を予測し続け、実測とのずれ（予測残差）を測る。
+  3. 残差が基準期間の水準を超え続けたら「ダイナミクスが切り替わった」と判断する。
+
+    python dmd_anomaly.py              # 合成データでデモを実行し、図を保存
+    python dmd_anomaly.py --trials 10  # 乱数を変えて、他の方式と検知率・誤報を比較（約10分）
+
+自分のデータ X: (チャンネル数, サンプル数) に使う場合:
+
+    det = DMDAnomalyDetector(r=8, delays=6, horizon=4)
+    det.fit(X[:, :600])                # 基準期間（正常）でモデルを作る
+    det.calibrate(X[:, 640:1200])      # 別の正常期間で閾値の基準を決める
+    z, alarms = det.detect(X)          # まとめて判定
+    # リアルタイムに使う場合は 1 サンプルずつ:
+    det.reset()
+    for x in X.T:
+        z_t, alarm = det.push(x)
+
+注意:
+  * 合成データでしか検証していない。実データでは r / delays / horizon / k の調整と、
+    行動ラベルを使った検知率・誤報率の評価が必要。
+  * モデルを当てはめる区間と、閾値の基準を決める区間は必ず分ける。
+  * 蛍光の退色などのゆっくりしたドリフトは、事前に除去しておく。
+  * スコアが閾値の前後で揺れると、1回の切り替わりの中で複数回発報する。
+"""
+import argparse
+from collections import deque
+
+import numpy as np
+
+
+# ------------------------------------------------------------------ DMD本体
+def delay_embed(X, d):
+    """時間遅れ埋め込み。X: (n_ch, T) -> (n_ch*d, T-d+1)。
+    各列は [x_t; x_{t-1}; ...; x_{t-d+1}]（先頭 n_ch 行が最新サンプル）。"""
+    T = X.shape[1]
+    return np.vstack([X[:, d - 1 - i: T - i] for i in range(d)])
+
+
+def fit_dmd(H, r):
+    """H の列を時系列とみなし、基底 U と縮約行列 A_tilde (r x r) を返す。"""
+    X, Xp = H[:, :-1], H[:, 1:]
+    U, s, Vh = np.linalg.svd(X, full_matrices=False)
+    r = min(r, int(np.sum(s > s[0] * 1e-10)))
+    U, s, V = U[:, :r], s[:r], Vh[:r].T
+    return U, U.T @ Xp @ V / s
+
+
+def dmd_eigs(H, r, dt):
+    """窓 H のDMD固有値を連続時間に直して返す（実部=成長率, 虚部/2π=周波数[Hz]）。"""
+    _, A_tilde = fit_dmd(H, r)
+    return np.log(np.linalg.eigvals(A_tilde).astype(complex)) / dt
+
+
+# ------------------------------------------------------------------ 検知器
+class DMDAnomalyDetector:
+    """基準モデルを固定し、予測残差で「ダイナミクスの変化」を検知する。
+
+    r       : DMDのランク（残す特異値の数）
+    delays  : 時間遅れ埋め込みの段数（1 なら埋め込みなし）
+    horizon : 何ステップ先を予測して比べるか
+    k       : 閾値（基準期間に対するロバストzスコア）
+    persist : 閾値を何サンプル連続で超えたら発報するか
+    smooth  : スコアの移動平均の幅（過去方向のみ）
+    """
+
+    def __init__(self, r=8, delays=6, horizon=4, k=4.0, persist=2, smooth=2):
+        self.r, self.delays, self.horizon = r, delays, horizon
+        self.k, self.persist, self.smooth = k, persist, smooth
+        self.med, self.mad = 0.0, 1.0
+        self.reset()
+
+    # --- 学習 ---
+    def fit(self, X_ref):
+        """基準期間 X_ref: (n_ch, T) でDMDを当てはめ、残差の共分散も覚えておく。"""
+        h = self.horizon
+        self.mu = X_ref.mean(axis=1, keepdims=True)
+        H = delay_embed(X_ref - self.mu, self.delays)
+        self.U, A = fit_dmd(H, self.r)
+        self.Ah = np.linalg.matrix_power(A, h)        # h ステップ分まとめて進める
+        Z = self.U.T @ H                              # 縮約空間での軌道
+        E = Z[:, h:] - self.Ah @ Z[:, :-h]            # 基準期間での予測残差
+        S = np.atleast_2d(np.cov(E))
+        self.L = np.linalg.cholesky(S + 1e-12 * np.trace(S) * np.eye(len(S)))
+        return self
+
+    def calibrate(self, X_calib):
+        """モデルの当てはめに使っていない正常期間で、スコアの中央値とばらつきを決める。"""
+        s = self._smooth(self.score(X_calib))
+        self.med = np.nanmedian(s)
+        self.mad = 1.4826 * np.nanmedian(np.abs(s - self.med)) + 1e-12
+        return self
+
+    # --- まとめて判定 ---
+    def score(self, X):
+        """各時刻の異常スコア。score[t] は時刻 t-horizon までのデータによる予測と、
+        時刻 t の実測のずれ（基準期間の残差で白色化した距離）。先頭は NaN。"""
+        h, d = self.horizon, self.delays
+        Z = self.U.T @ delay_embed(X - self.mu, d)
+        E = Z[:, h:] - self.Ah @ Z[:, :-h]
+        s = np.full(X.shape[1], np.nan)
+        s[d - 1 + h:] = np.linalg.norm(np.linalg.solve(self.L, E), axis=0)
+        return s
+
+    def _smooth(self, s):
+        if self.smooth <= 1:
+            return s
+        out = np.full(len(s), np.nan)
+        for i in np.flatnonzero(~np.isnan(s)):
+            out[i] = np.nanmean(s[max(0, i - self.smooth + 1): i + 1])
+        return out
+
+    def detect(self, X):
+        """(z, alarms) を返す。z はロバストzスコア、alarms は発報したサンプル番号。"""
+        z = (self._smooth(self.score(X)) - self.med) / self.mad
+        return z, alarms_from_z(z, self.k, self.persist)
+
+    # --- 1サンプルずつ判定（リアルタイム用） ---
+    def reset(self):
+        self._x = deque(maxlen=self.delays + self.horizon)
+        self._s = deque(maxlen=max(1, self.smooth))
+        self._run = 0
+
+    def push(self, x):
+        """最新の1サンプル x: (n_ch,) を受け取り、(z, 発報したか) を返す。"""
+        self._x.append(np.asarray(x, float) - self.mu[:, 0])
+        if len(self._x) < self._x.maxlen:
+            return np.nan, False
+        buf, d, h = list(self._x), self.delays, self.horizon
+        now = np.concatenate(buf[::-1][:d])           # [x_t; x_{t-1}; ...]
+        past = np.concatenate(buf[::-1][h:h + d])     # h ステップ前の状態
+        e = self.U.T @ now - self.Ah @ (self.U.T @ past)
+        self._s.append(np.linalg.norm(np.linalg.solve(self.L, e)))
+        z = (np.mean(self._s) - self.med) / self.mad
+        self._run = self._run + 1 if z > self.k else 0
+        return z, self._run == self.persist
+
+
+def alarms_from_z(z, k, persist):
+    """z が k を persist サンプル連続で超えた時刻（連続 persist 回目）を返す。"""
+    over = np.nan_to_num(z, nan=-np.inf) > k
+    run = np.zeros(len(z), dtype=int)
+    for i in range(1, len(z)):
+        run[i] = run[i - 1] + 1 if over[i] else 0
+    return np.flatnonzero(run == persist)
+
+
+def robust_z(score, calib, smooth=2):
+    """比較用の方式に使う共通の後処理（移動平均 → 正常期間に対するロバストz）。"""
+    s = np.full(len(score), np.nan)
+    for i in np.flatnonzero(~np.isnan(score)):
+        s[i] = np.nanmean(score[max(0, i - smooth + 1): i + 1])
+    ref = s[calib[0]: calib[1]]
+    med = np.nanmedian(ref)
+    return (s - med) / (1.4826 * np.nanmedian(np.abs(ref - med)) + 1e-12)
+
+
+# ------------------------------------------------------------------ 比較用の方式
+def static_scores(X, n_ref, r=8, delays=6):
+    """動き方を見ない単純な方式: 基準期間の分布から状態がどれだけ離れたか。"""
+    mu = X[:, :n_ref].mean(axis=1, keepdims=True)
+    H = delay_embed(X - mu, delays)
+    U, _ = fit_dmd(H[:, :n_ref - delays + 1], r)
+    Z = U.T @ H
+    L = np.linalg.cholesky(np.cov(Z[:, :n_ref - delays + 1]))
+    s = np.full(X.shape[1], np.nan)
+    s[delays - 1:] = np.linalg.norm(np.linalg.solve(L, Z), axis=0)
+    return s
+
+
+def sliding_scores(X, window, mode, r=8, delays=6, horizon=4, n_pc=12, n_ref=600):
+    """直近の窓でDMDを当てはめ直し続ける方式（比較用）。
+    mode="recon"  : 窓の先頭から窓全体をDMDで再構成し、窓の末尾での誤差を見る
+    mode="predict": horizon 前までの窓で当てはめ、現在を予測して誤差を見る
+    計算を軽くするため、基準期間の主成分 n_pc 個に落としてから埋め込む。"""
+    mu = X[:, :n_ref].mean(axis=1, keepdims=True)
+    P = np.linalg.svd(X[:, :n_ref] - mu, full_matrices=False)[0][:, :n_pc]
+    Y = P.T @ (X - mu)
+    H = delay_embed(Y, delays)
+    s = np.full(X.shape[1], np.nan)
+    for j in range(window + horizon, H.shape[1]):
+        end = j + 1 if mode == "recon" else j - horizon + 1
+        Hw = H[:, end - window: end]
+        m = Hw.mean(axis=1, keepdims=True)
+        U, A = fit_dmd(Hw - m, r)
+        if mode == "recon":
+            z, err = U.T @ (Hw[:, 0] - m[:, 0]), []
+            for i in range(window):
+                if i >= window - horizon:
+                    err.append(np.linalg.norm((U @ z + m[:, 0] - Hw[:, i])[:n_pc]))
+                z = A @ z
+            s[j + delays - 1] = np.mean(err)
+        else:
+            z = np.linalg.matrix_power(A, horizon) @ (U.T @ (H[:, j - horizon] - m[:, 0]))
+            s[j + delays - 1] = np.linalg.norm((U @ z + m[:, 0] - H[:, j])[:n_pc])
+    return s
+
+
+# ------------------------------------------------------------------ 合成データ
+def synth_worm(fs=4.0, T_sec=900.0, n_ch=40, seed=0, shift=3.0, noise=0.15,
+               tau_ca=1.0, quiet_sec=300.0):
+    """線虫の全脳カルシウムイメージングを意識した擬似信号。
+
+    4次元の潜在状態が、2つの線形ダイナミクス（F: 前進らしき状態 / R: 後退らしき状態）
+    を行き来する。観測は n_ch 個の「ニューロン」への線形な混合に、カルシウム指示薬の
+    遅れ（時定数 tau_ca 秒の一次遅れ）と観測ノイズを加えたもの。
+
+    shift : R での固定点の移動量。0 なら「動き方」だけが変わり、平均的な位置は変わらない
+    最初の quiet_sec 秒は F のまま（基準モデルと閾値の決定に使う）。
+    戻り値: (X, episodes)  episodes は R の (開始, 終了) サンプル番号のリスト
+    """
+    rng = np.random.default_rng(seed)
+    T, dt = int(fs * T_sec), 1.0 / fs
+
+    def rot(f, tau):
+        th, rho = 2 * np.pi * f * dt, np.exp(-dt / tau)
+        return rho * np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+
+    def blk(a, b):
+        A = np.zeros((4, 4))
+        A[:2, :2], A[2:, 2:] = a, b
+        return A
+
+    A_F, mu_F = blk(rot(0.05, 30.0), rot(0.0, 4.0)), np.zeros(4)
+    A_R, mu_R = blk(rot(0.15, 8.0), rot(0.0, 2.0)), np.array([0, 0, shift, 0.0])
+
+    in_R, episodes, t = np.zeros(T, dtype=bool), [], quiet_sec
+    while True:
+        t += rng.uniform(40, 80)                      # F の持続時間
+        dur = rng.uniform(10, 20)                     # R の持続時間
+        if t + dur > T_sec - 5:
+            break
+        k0, k1 = int(t * fs), int((t + dur) * fs)
+        in_R[k0:k1] = True
+        episodes.append((k0, k1))
+        t += dur
+
+    C = rng.standard_normal((n_ch, 4))
+    z, f, a = np.zeros(4), np.zeros(n_ch), np.exp(-dt / tau_ca)
+    X = np.empty((n_ch, T))
+    for k in range(T):
+        A, mu = (A_R, mu_R) if in_R[k] else (A_F, mu_F)
+        z = mu + A @ (z - mu) + 0.12 * rng.standard_normal(4)
+        f = a * f + (1 - a) * (C @ z)                 # 指示薬の遅れ
+        X[:, k] = f + noise * rng.standard_normal(n_ch)
+    return X, episodes
+
+
+# ------------------------------------------------------------------ 評価
+FS = 4.0
+N_REF = int(150 * FS)                                 # 0-150 s でモデルを作る
+CALIB = (int(160 * FS), int(300 * FS))                # 160-300 s で閾値の基準を決める
+
+
+def evaluate(alarms, episodes, n, grace=8.0):
+    """各エピソードの検知までの時間[s]（未検知は None）、誤報の数、正常時間[分]。"""
+    delays = []
+    normal = np.ones(n, dtype=bool)
+    normal[:CALIB[1]] = False
+    for k0, k1 in episodes:
+        hit = alarms[(alarms >= k0) & (alarms < k1)]
+        delays.append((hit[0] - k0) / FS if len(hit) else None)
+        normal[k0: k1 + int(grace * FS)] = False      # R の最中と直後は誤報に数えない
+    return delays, int(np.sum(normal[alarms])), normal.sum() / FS / 60
+
+
+def trials(n, k=4.0, persist=2):
+    """乱数を変えて、検知率・検知までの時間・誤報を方式ごとに集計する。"""
+    scenarios = [("大きく移動する (shift=3)", 3.0), ("少しだけ移動する (shift=1)", 1.0),
+                 ("動き方だけ変わる (shift=0)", 0.0)]
+    for label, shift in scenarios:
+        print(f"\n[R で固定点が{label}]")
+        agg = {}
+        for seed in range(n):
+            X, ep = synth_worm(fs=FS, seed=seed, shift=shift)
+            det = DMDAnomalyDetector(k=k, persist=persist)
+            det.fit(X[:, :N_REF]).calibrate(X[:, CALIB[0]:CALIB[1]])
+            zs = {"DMD予測残差（基準モデル固定）": det.detect(X)[0],
+                  "状態の位置だけを見る閾値": robust_z(static_scores(X, N_REF), CALIB),
+                  "直近60秒で当てはめ直して予測": robust_z(
+                      sliding_scores(X, 240, "predict", n_ref=N_REF), CALIB),
+                  "直近60秒を再構成して誤差を見る": robust_z(
+                      sliding_scores(X, 240, "recon", n_ref=N_REF), CALIB)}
+            for name, z in zs.items():
+                d, fa, mins = evaluate(alarms_from_z(z, k, persist), ep, X.shape[1])
+                a = agg.setdefault(name, [[], 0, 0.0])
+                a[0] += d
+                a[1] += fa
+                a[2] += mins
+        for name, (d, fa, mins) in agg.items():
+            hit = [x for x in d if x is not None]
+            med = f"{np.median(hit):.2f}" if hit else "-"
+            print(f"  {name}: {len(hit)}/{len(d)} 回検知, 中央値 {med} s, "
+                  f"誤報 {fa} 回 / {mins:.0f} 分")
+
+
+def demo(out="dmd_anomaly_demo.png"):
+    X, ep = synth_worm(fs=FS, seed=0)
+    det = DMDAnomalyDetector().fit(X[:, :N_REF]).calibrate(X[:, CALIB[0]:CALIB[1]])
+    z, alarms = det.detect(X)
+    z_static = robust_z(static_scores(X, N_REF), CALIB)
+
+    # 1サンプルずつ処理しても同じ結果になることを確認する
+    det.reset()
+    online = np.array([det.push(x) for x in X.T])
+    assert np.allclose(online[:, 0], z, equal_nan=True)
+    assert np.array_equal(np.flatnonzero(online[:, 1]), alarms)
+
+    delays, fa, mins = evaluate(alarms, ep, X.shape[1])
+    print(f"R エピソード {len(ep)} 回 / 誤報 {fa} 回（正常 {mins:.1f} 分）")
+    for (k0, _), d in zip(ep, delays):
+        print(f"  {k0 / FS:6.1f} s に切り替わり -> "
+              + (f"{d:.2f} s 後に検知" if d is not None else "検知できず"))
+
+    plot_demo(X, ep, z, z_static, alarms, det.k, out)
+    print(f"図を保存: {out}")
+
+
+def plot_demo(X, ep, z, z_static, alarms, k, out):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib import font_manager
+
+    jp = [f.name for f in font_manager.fontManager.ttflist if "Sans CJK JP" in f.name]
+    if jp:
+        plt.rcParams["font.family"] = jp[0]
+    ink, muted, grid, surface = "#0b0b0b", "#52514e", "#e4e3df", "#fcfcfb"
+    blue, orange = "#2a78d6", "#eb6834"
+
+    t = np.arange(X.shape[1]) / FS
+    fig, ax = plt.subplots(2, 1, figsize=(10, 5.6), sharex=True, facecolor=surface,
+                           gridspec_kw={"height_ratios": [1, 1.25]})
+    order = np.argsort(-np.abs(X[:, ep[0][0]:ep[0][1]].mean(axis=1)))[:5]
+    for i, ch in enumerate(order):
+        ax[0].plot(t, X[ch] / np.abs(X[ch]).max() + 1.9 * i, lw=0.9, color=muted)
+    ax[0].set_yticks([])
+    ax[0].set_ylabel("信号（40チャンネル中5つ）", color=muted)
+    ax[0].set_title("合成信号と異常スコア（網掛けは R の期間）", loc="left",
+                    color=ink, fontsize=12)
+
+    ax[1].plot(t, z_static, lw=1.4, color=orange, label="状態の位置だけを見る閾値")
+    ax[1].plot(t, z, lw=1.8, color=blue, label="DMD予測残差")
+    ax[1].axhline(k, color=muted, lw=1, ls=(0, (4, 3)))
+    ax[1].text(t[CALIB[1]] + 2, k, f"閾値 z = {k:g}", color=muted, va="bottom", fontsize=9)
+    top = np.nanmax(np.r_[z[CALIB[1]:], z_static[CALIB[1]:]]) * 1.12
+    ax[1].plot(alarms / FS, np.full(len(alarms), top * 0.97), "v", ms=7, color=blue,
+               mec=surface, mew=1, ls="none", label="DMDの発報")
+    ax[1].set_ylim(-4, top)
+    ax[1].set_ylabel("異常スコア（ロバストz）", color=muted)
+    ax[1].set_xlabel("時間 [s]", color=muted)
+    ax[1].legend(loc="lower left", bbox_to_anchor=(0, 1.0), fontsize=9, frameon=False,
+                 ncols=3, labelcolor=ink, borderaxespad=0.2)
+    for a in ax:
+        a.set_facecolor(surface)
+        for k0, k1 in ep:
+            a.axvspan(k0 / FS, k1 / FS, color="#d9d8d3", lw=0, zorder=0)
+        a.tick_params(colors=muted, length=3)
+        for side in ("top", "right"):
+            a.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            a.spines[side].set_color(grid)
+    ax[1].grid(axis="y", color=grid, lw=0.8)
+    ax[1].set_axisbelow(True)
+    ax[1].set_xlim(t[CALIB[1]], t[-1])
+    fig.tight_layout()
+    fig.savefig(out, dpi=160, facecolor=surface)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--trials", type=int, default=0, help="乱数を変えて集計する回数")
+    args = p.parse_args()
+    trials(args.trials) if args.trials else demo()
