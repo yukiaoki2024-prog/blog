@@ -1,0 +1,487 @@
+"""刺激試行のDMD解析: 刺激で介在ニューロンの「モード」は変わるのか
+
+想定する実験:
+  1. 刺激なしの自発活動を記録する（前進 F / 後退 R などの状態ラベルつき）。
+  2. 刺激を繰り返し与える。感覚ニューロンは毎回応答するが、介在ニューロンは
+     応答したりしなかったりする。
+
+このコードがやること:
+  * 介在ニューロンの信号を時間遅れ埋め込み（6段）してからSVDで縮約する（Hankel-DMD）。
+  * 自発活動から、状態ごとの線形モデル（F モデル・R モデル）を作る。
+    とびとびの区間を束ねて1つのモデルを当てはめる（区間・試行の束ね）。
+  * 各試行について、刺激後の残差の出方から応答の型を判別する。
+      ignore : 残差が出ない（刺激は無視された）
+      kick   : F モデルの残差が刺激直後だけ出る（モードは同じで、振幅だけ動いた）
+      switch : F モデルでは残差が続くが、R モデルなら説明できる（既存の状態へ切り替わった）
+      new    : 自発活動の部分空間の外に成分が出る（自発活動にないモードが現れた）
+  * 感覚ニューロンを入力とするDMDc（z' = A z + B u + c）で、感覚ニューロンの活動が
+    介在ニューロンの予測を改善するか（グレンジャー因果に相当）を調べる。
+  * 刺激直前の縮約状態から、応答するかどうかを予測できるか（AUC）を調べる。
+
+    python dmdc_trials.py              # 合成データ1本で実行し、図を保存
+    python dmdc_trials.py --trials 10  # 乱数を変えて集計
+
+自分のデータで使う場合:
+
+    res = analyze(X_int, f_segments, r_segments, sham_segments, onsets)
+    res["types"]                                   # 各試行の型
+    granger_by_context(res, X_sens, onsets, res["types"] != "ignore")
+    context_auc(res, onsets, res["types"] != "ignore")
+
+  X_int (介在ニューロン数, T) と X_sens (感覚ニューロン数, T) は同じ時間軸。
+  区間は (開始, 終了) のサンプル番号のリストで、自発活動のどこが F / R かは
+  行動の記録などから与える。
+
+注意:
+  * 合成データでしか検証していない。合成データは、ここで仮定した3つの型がそのまま
+    起きるように作ってあるので、実データでの成績はこれより悪くなる。
+  * 窓の長さ（EARLY / LATE / OFFW）はサンプル数で指定している。サンプリング周波数や
+    刺激の持続時間が違う場合は合わせて変える。
+"""
+import argparse
+
+import numpy as np
+
+FS = 4.0                                   # サンプリング周波数 [Hz]
+R_RANK, DELAYS = 8, 6                      # DMDのランクと時間遅れ埋め込みの段数（Hankel-DMD）
+EARLY = (1, 16)                            # 刺激直後の窓 [サンプル]（0.25-4 s）
+LATE = (24, 48)                            # 遅い窓（6-12 s）
+OFFW = (8, 48)                             # 部分空間外の成分を見る窓（2-12 s）
+K_Z = 4.0                                  # 判定の閾値（偽試行に対するロバストz）
+
+
+# ------------------------------------------------------------------ 部品
+def delay_embed(X, d):
+    """時間遅れ埋め込み。X: (n_ch, T) -> (n_ch*d, T-d+1)。列 j は時刻 j+d-1 に対応。"""
+    T = X.shape[1]
+    return np.vstack([X[:, d - 1 - i: T - i] for i in range(d)])
+
+
+def pair_index(segments):
+    """区間 (start, stop) のリストから、区間をまたがない (k, k+1) の k を集める。
+    DMDに必要なのは「ある時刻と次の時刻」の組だけなので、とびとびの区間や
+    別々の試行をそのまま束ねられる。"""
+    idx = [np.arange(a, b - 1) for a, b in segments if b - a >= 2]
+    return np.concatenate(idx) if idx else np.array([], dtype=int)
+
+
+def fit_linear(Z, idx, U_in=None, ridge=1e-8):
+    """z_{k+1} = A z_k (+ B u_k) + c を、idx の時刻の組だけを使って最小二乗で当てはめる。
+    戻り値 dict: A, B (入力なしなら None), c, L (残差の共分散のコレスキー因子)"""
+    r = Z.shape[0]
+    G = [Z[:, idx]] + ([U_in[:, idx]] if U_in is not None else []) + [np.ones((1, len(idx)))]
+    G = np.vstack(G)
+    W = Z[:, idx + 1] @ G.T @ np.linalg.inv(G @ G.T + ridge * np.trace(G @ G.T) * np.eye(len(G)))
+    E = Z[:, idx + 1] - W @ G
+    S = np.cov(E)
+    return {"A": W[:, :r], "B": W[:, r:-1] if U_in is not None else None, "c": W[:, -1:],
+            "L": np.linalg.cholesky(S + 1e-9 * np.trace(S) * np.eye(r))}
+
+
+def residual(Z, m, U_in=None):
+    """1ステップ予測の残差 e_k = z_k - (A z_{k-1} + B u_{k-1} + c)。e[:, 0] は NaN。"""
+    pred = m["A"] @ Z[:, :-1] + m["c"]
+    if m["B"] is not None and U_in is not None:
+        pred = pred + m["B"] @ U_in[:, :-1]
+    E = np.full(Z.shape, np.nan)
+    E[:, 1:] = Z[:, 1:] - pred
+    return E
+
+
+def whiten(E, m):
+    """残差を、当てはめ時の残差の共分散で白色化する（正常時は各成分がほぼ分散1になる）。"""
+    return np.linalg.solve(m["L"], E)
+
+
+def coherent(Ew, start, stop):
+    """窓 [start, stop) の中で白色化残差を「ベクトルのまま」平均してから大きさを測る。
+    刺激が同じ向きに押し続ける小さなずれは、1時刻ごとの大きさを平均するより
+    ずっと拾いやすい。ずれがなければ sqrt(r) 程度の値になる。"""
+    W = Ew[:, start:stop]
+    return np.linalg.norm(np.nanmean(W, axis=1)) * np.sqrt(W.shape[1])
+
+
+def auc(score, label):
+    """ROC曲線の下の面積（順位から計算）。label は 0/1。"""
+    score, label = np.asarray(score, float), np.asarray(label, bool)
+    if label.all() or (~label).all():
+        return np.nan
+    rank = np.argsort(np.argsort(score)) + 1.0
+    n1, n0 = label.sum(), (~label).sum()
+    return (rank[label].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)
+
+
+def loo_lda_scores(F, y):
+    """特徴 F: (試行数, 次元) と 0/1 ラベル y から、1つ抜き交差検証の線形判別スコアを返す。"""
+    F, y = np.asarray(F, float), np.asarray(y, bool)
+    out = np.empty(len(y))
+    for i in range(len(y)):
+        keep = np.arange(len(y)) != i
+        Ft, yt = F[keep], y[keep]
+        Sw = np.cov(Ft[yt].T) + np.cov(Ft[~yt].T) + 1e-6 * np.eye(F.shape[1])
+        w = np.linalg.solve(Sw, Ft[yt].mean(0) - Ft[~yt].mean(0))
+        out[i] = F[i] @ w
+    return out
+
+
+# ------------------------------------------------------------------ 解析本体
+def analyze(X_int, f_segments, r_segments, sham_segments, onsets,
+            r=R_RANK, d=DELAYS, k=K_Z):
+    """自発活動でモデルを作り、各試行の応答の型を判別する。
+
+    X_int         : 介在ニューロンの信号 (n, T)。感覚ニューロンは含めない
+    f_segments    : モデルの当てはめに使う自発活動の F 区間 [(start, stop), ...]
+    r_segments    : 同じく R 区間
+    sham_segments : 閾値の基準を作るための自発活動の F 区間（当てはめに使っていない部分）
+    onsets        : 刺激時刻のサンプル番号
+    戻り値 dict   : 各試行の型 (types)、統計量、時系列スコアなど
+    """
+    off = d - 1
+    fit_all = sorted(f_segments + r_segments)
+    cols = np.concatenate([np.arange(a + off, b) for a, b in fit_all]) - off
+    H = delay_embed(X_int, d)                      # 列 j <-> 時刻 j + off
+    mu = H[:, cols].mean(axis=1, keepdims=True)
+    U = np.linalg.svd(H[:, cols] - mu, full_matrices=False)[0][:, :r]
+    Zc = U.T @ (H - mu)
+    # 時刻 t の列に揃える（先頭 off サンプルは NaN）
+    T = X_int.shape[1]
+    Z = np.full((r, T), np.nan)
+    Z[:, off:] = Zc
+    out_norm = np.full(T, np.nan)
+    out_norm[off:] = np.linalg.norm(H - mu - U @ Zc, axis=0)
+
+    trim = int(3 * FS)                             # 状態が切り替わった直後は当てはめに使わない
+    seg = lambda S: [(max(a + trim, off), b) for a, b in S if b - a > trim + 2]
+    mF = fit_linear(Z, pair_index(seg(f_segments)))
+    mR = fit_linear(Z, pair_index(seg(r_segments)))
+    eF = whiten(residual(Z, mF), mF)               # F モデルの白色化残差 (r, T)
+    eR = whiten(residual(Z, mR), mR)               # R モデルの白色化残差
+
+    def stats(k0):
+        return np.array([coherent(eF, k0 + EARLY[0], k0 + EARLY[1]),
+                         coherent(eF, k0 + LATE[0], k0 + LATE[1]),
+                         coherent(eR, k0 + LATE[0], k0 + LATE[1]),
+                         np.nanmean(out_norm[k0 + OFFW[0]: k0 + OFFW[1]])])
+
+    # 偽試行: 刺激のない F 区間に、試行と同じ窓を当てた場合の統計量
+    step = int(5 * FS)
+    sham = np.array([stats(k0) for a, b in sham_segments
+                     for k0 in range(a + int(15 * FS), b - LATE[1], step)])
+    med = np.median(sham, axis=0)
+    mad = 1.4826 * np.median(np.abs(sham - med), axis=0) + 1e-12
+    # R モデルの残差は「R の最中ならこの程度」という基準と比べる
+    n_late = LATE[1] - LATE[0]
+    r_ref = np.array([coherent(eR, k0, k0 + n_late) for a, b in seg(r_segments)
+                      for k0 in range(a, b - n_late, int(FS))])
+    r_med = np.median(r_ref)
+    r_mad = 1.4826 * np.median(np.abs(r_ref - r_med)) + 1e-12
+
+    def classify(st):
+        z_early, z_late, _, z_off = (st - med) / mad
+        if z_off > k:
+            return "new"
+        if z_late > k:
+            return "switch" if (st[2] - r_med) / r_mad < k else "other"
+        return "kick" if z_early > k else "ignore"
+
+    S = np.array([stats(k0) for k0 in onsets])
+    return {"types": np.array([classify(s) for s in S]), "stats": S,
+            "sham_types": np.array([classify(s) for s in sham]),
+            "z_stats": (S - med) / mad, "Z": Z, "U": U, "mu": mu, "mF": mF, "mR": mR,
+            "eF": eF, "eR": eR, "off": out_norm, "med": med, "mad": mad,
+            "f_fit": seg(f_segments)}
+
+
+def granger_lr(Z, u, idx):
+    """感覚ニューロン u の過去が、介在ニューロンの縮約状態 Z の予測を改善するかの検定。
+    z' = A z + c と z' = A z + B u + c（DMDc）を同じ組 idx に当てはめ、尤度比で比べる
+    （多変量のグレンジャー因果検定に相当）。戻り値: (尤度比統計量, 自由度, p値)
+    残差に時間相関が残っていると p値は小さく出すぎるので、大小の比較に使うのが無難。"""
+    from scipy.stats import chi2
+    E0 = residual(Z, fit_linear(Z, idx))[:, idx + 1]
+    E1 = residual(Z, fit_linear(Z, idx, u), u)[:, idx + 1]
+    lr = len(idx) * (np.linalg.slogdet(np.cov(E0))[1] - np.linalg.slogdet(np.cov(E1))[1])
+    df = Z.shape[0] * u.shape[0]
+    return lr, df, chi2.sf(lr, df)
+
+
+def granger_by_context(res, X_sens, onsets, responded, win=(-20, 48)):
+    """グレンジャー因果を、全試行 / 刺激前の状態から「応答しそう」と予測された半分 /
+    「無視しそう」と予測された半分 で比べる。予測は刺激前の状態だけを使い（1つ抜き交差検証）、
+    刺激後のデータは見ていない。効き方が状態に依存する（ゲートがある）なら、前者で大きくなる。"""
+    Z, onsets = res["Z"], np.asarray(onsets)
+    u = X_sens - X_sens[:, :int(60 * FS)].mean(axis=1, keepdims=True)
+    score = loo_lda_scores(Z[:, onsets].T, responded)
+    hi = score >= np.median(score)
+    pairs = lambda on: pair_index([(k0 + win[0], k0 + win[1]) for k0 in on])
+    return {"all": granger_lr(Z, u, pairs(onsets)),
+            "likely": granger_lr(Z, u, pairs(onsets[hi])),
+            "unlikely": granger_lr(Z, u, pairs(onsets[~hi]))}
+
+
+def context_auc(res, onsets, responded):
+    """刺激直前の縮約状態から、応答するかどうかを予測できるか（1つ抜き交差検証のAUC）。"""
+    F = res["Z"][:, np.asarray(onsets)].T
+    return auc(loo_lda_scores(F, responded), responded)
+
+
+def osc_mode(Z, idx, dt=1 / FS):
+    """束ねた組から A を当てはめ、最も減衰の遅い振動モードの (周波数[Hz], 時定数[s]) を返す。
+    時定数が負なら成長するモード。"""
+    lam = np.linalg.eigvals(fit_linear(Z, idx)["A"]).astype(complex)
+    lam = lam[np.abs(lam.imag) > 1e-6]
+    if len(lam) == 0:
+        return np.nan, np.nan
+    l = lam[np.argmax(np.abs(lam))]
+    return abs(np.angle(l)) / (2 * np.pi * dt), -dt / np.log(np.abs(l))
+
+
+# ------------------------------------------------------------------ 合成データ
+def synth_experiment(seed=0, n_int=30, n_sens=4, spont_sec=1200.0, n_trials=80,
+                     kinds=("kick", "switch", "new"), noise=0.15, tau_ca=1.0, gate_gain=2.5,
+                     strength=1.0):
+    """自発活動（F と R を行き来する）と、それに続く刺激試行の擬似データを作る。
+
+    潜在状態 z（4次元）が F / R の線形ダイナミクスを行き来する。刺激のたびに感覚入力 s が
+    立ち上がり、時定数2秒で減衰する。応答するかどうかは刺激時点の z[0]（ゆっくり変動する
+    成分 = コンテキスト）で確率的に決まり、応答する場合は kinds のどれかが起きる。
+      kick   : z が s に比例して押される（ダイナミクスは F のまま）
+      switch : R に10-20秒切り替わる
+      new    : 自発活動にない2次元の振動モード w（0.3 Hz）が s に駆動される
+    刺激後14秒間は、自発的な R への切り替わりは起きないようにしてある。
+    strength は kick と new の応答の大きさ（1.0 が標準）。
+    戻り値 dict: X_int, X_sens, in_R (各時刻が R か), n_spont, onsets, truth, p_respond
+    """
+    rng = np.random.default_rng(seed)
+    dt = 1.0 / FS
+
+    def rot(f, tau):
+        th, rho = 2 * np.pi * f * dt, np.exp(-dt / tau)
+        return rho * np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+
+    def blk(a, b):
+        A = np.zeros((4, 4))
+        A[:2, :2], A[2:, 2:] = a, b
+        return A
+
+    A_F, mu_F = blk(rot(0.05, 30.0), rot(0.0, 4.0)), np.zeros(4)
+    A_R, mu_R = blk(rot(0.15, 8.0), rot(0.0, 2.0)), np.array([0, 0, 3.0, 0.0])
+    A_new = rot(0.3, 15.0)
+    B_kick = strength * np.array([0.15, 0.0, 0.3, 0.2])
+    b_new = strength * np.array([0.35, 0.0])
+    sd_ctx = 0.12 / np.sqrt(1 - np.exp(-2 * dt / 30.0))      # z[0] の定常標準偏差
+    a_s, a_ca = np.exp(-dt / 2.0), np.exp(-dt / tau_ca)
+
+    C = rng.standard_normal((n_int, 4))
+    C_new = rng.standard_normal((n_int, 2))
+    c_s = rng.uniform(0.8, 1.6, n_sens)
+
+    n_spont = int(spont_sec * FS)
+    z, w, s = np.zeros(4), np.zeros(2), 0.0
+    f_int, f_sens = np.zeros(n_int), np.zeros(n_sens)
+    X_int, X_sens, in_R = [], [], []
+    onsets, truth, p_resp = [], [], []
+    state_R, r_end, last_R_end, hold = False, -1, -10 ** 9, -1
+    next_switch = int(rng.uniform(40, 80) * FS)
+    next_stim = n_spont + int(rng.uniform(30, 45) * FS)
+    kick_on = new_on = False
+    k = 0
+    while len(onsets) < n_trials or k < onsets[-1] + int(20 * FS):
+        # --- 状態の切り替わり ---
+        if state_R and k >= r_end:
+            state_R, last_R_end = False, k
+            next_switch = max(next_switch, k + int(rng.uniform(40, 80) * FS))
+        if not state_R and k >= next_switch:
+            if k < hold:
+                next_switch = hold + int(rng.uniform(5, 30) * FS)
+            else:
+                state_R, r_end = True, k + int(rng.uniform(10, 20) * FS)
+        # --- 刺激 ---
+        stim = 0.0
+        if len(onsets) < n_trials and k >= next_stim:
+            if state_R or k - last_R_end < int(15 * FS):
+                next_stim = k + int(5 * FS)                  # F が落ち着くまで待つ
+            else:
+                stim, hold = 1.0, k + int(14 * FS)
+                p = 1 / (1 + np.exp(-gate_gain * z[0] / sd_ctx))
+                kind = rng.choice(kinds) if rng.random() < p else "ignore"
+                kick_on, new_on = kind == "kick", kind == "new"
+                if kind == "switch":
+                    state_R, r_end = True, k + 1 + int(rng.uniform(10, 20) * FS)
+                onsets.append(k)
+                truth.append(kind)
+                p_resp.append(p)
+                next_stim = k + int(rng.uniform(30, 45) * FS)
+        # --- 1ステップ進める ---
+        A, mu = (A_R, mu_R) if state_R else (A_F, mu_F)
+        z = mu + A @ (z - mu) + 0.12 * rng.standard_normal(4) + (B_kick * s if kick_on else 0)
+        w = A_new @ w + (b_new * s if new_on else 0)
+        s = a_s * s + stim
+        f_int = a_ca * f_int + (1 - a_ca) * (C @ z + C_new @ w)   # カルシウム指示薬の遅れ
+        f_sens = a_ca * f_sens + (1 - a_ca) * (c_s * s)
+        X_int.append(f_int + noise * rng.standard_normal(n_int))
+        X_sens.append(f_sens + noise * rng.standard_normal(n_sens))
+        in_R.append(state_R)
+        k += 1
+    return {"X_int": np.array(X_int).T, "X_sens": np.array(X_sens).T,
+            "in_R": np.array(in_R), "n_spont": n_spont, "onsets": np.array(onsets),
+            "truth": np.array(truth), "p_respond": np.array(p_resp)}
+
+
+def segments_of(mask, lo, hi):
+    """mask が True の連続区間を (start, stop) のリストで返す（[lo, hi) の範囲）。"""
+    m = np.zeros(len(mask) + 2, dtype=bool)
+    m[lo + 1: hi + 1] = mask[lo:hi]
+    edges = np.flatnonzero(m[1:] != m[:-1])
+    return list(zip(edges[::2], edges[1::2]))
+
+
+def run(seed=0, d=DELAYS, **kw):
+    """合成データを作り、解析一式を実行する。d は時間遅れの段数（1 なら埋め込みなし）。"""
+    D = synth_experiment(seed=seed, **kw)
+    n_fit = int(0.6 * D["n_spont"])                # 自発活動の前半6割で当てはめ、残りを偽試行に使う
+    res = analyze(D["X_int"],
+                  f_segments=segments_of(~D["in_R"], 0, n_fit),
+                  r_segments=segments_of(D["in_R"], 0, D["n_spont"]),
+                  sham_segments=segments_of(~D["in_R"], n_fit, D["n_spont"]),
+                  onsets=D["onsets"], d=d)
+    res["granger"] = granger_by_context(res, D["X_sens"], D["onsets"],
+                                        res["types"] != "ignore")
+    return D, res
+
+
+# ------------------------------------------------------------------ 集計と図
+KINDS = ["ignore", "kick", "switch", "new"]
+
+
+def trials(n, **kw):
+    conf = {t: {p: 0 for p in KINDS + ["other"]} for t in KINDS}
+    sham = {p: 0 for p in KINDS + ["other"]}
+    g = {key: [] for key in ("all", "likely", "unlikely")}
+    aucs_true, aucs_det, aucs_top, single, pooled = [], [], [], [], []
+    for seed in range(n):
+        D, res = run(seed, **kw)
+        for t, p in zip(D["truth"], res["types"]):
+            conf[t][p] += 1
+        for p in res["sham_types"]:
+            sham[p] += 1
+        for key in g:
+            g[key].append(res["granger"][key])
+        aucs_true.append(context_auc(res, D["onsets"], D["truth"] != "ignore"))
+        aucs_det.append(context_auc(res, D["onsets"], res["types"] != "ignore"))
+        aucs_top.append(auc(D["p_respond"], D["truth"] != "ignore"))
+        # 束ねの効果: R の固有値を、1区間ずつ / 全区間を束ねて 推定する（真値 0.15 Hz, 8 s）
+        segs = [(a + int(3 * FS), b) for a, b in segments_of(D["in_R"], 0, D["n_spont"])]
+        single += [osc_mode(res["Z"], pair_index([sg])) for sg in segs]
+        pooled.append(osc_mode(res["Z"], pair_index(segs)))
+
+    print("\n[応答の型の判別]  行 = 実際に起きたこと, 列 = 判定")
+    print("          " + "".join(f"{p:>8s}" for p in KINDS + ["other"]))
+    for t in KINDS:
+        print(f"  {t:8s}" + "".join(f"{conf[t][p]:8d}" for p in KINDS + ["other"]))
+    tot = sum(sham.values())
+    print("  偽試行  " + "".join(f"{sham[p]:8d}" for p in KINDS + ["other"]) + f"   (計 {tot})")
+
+    print("\n[グレンジャー因果: 感覚ニューロン -> 介在ニューロン（尤度比統計量, 自由度 "
+          f"{g['all'][0][1]}）]")
+    for key, name in [("all", "全試行"), ("likely", "応答しそうと予測された半分"),
+                      ("unlikely", "無視しそうと予測された半分")]:
+        lr = np.array([v[0] for v in g[key]])
+        pv = np.array([v[2] for v in g[key]])
+        print(f"  {name}: 中央値 {np.median(lr):.0f} (範囲 {lr.min():.0f}-{lr.max():.0f}), "
+              f"p < 0.01 が {np.sum(pv < 0.01)}/{len(pv)} 本")
+
+    print("\n[刺激直前の縮約状態から応答を予測するAUC]")
+    print(f"  正解ラベルに対して: {np.nanmean(aucs_true):.2f} "
+          f"(範囲 {np.nanmin(aucs_true):.2f}-{np.nanmax(aucs_true):.2f})")
+    print(f"  残差による判定に対して: {np.nanmean(aucs_det):.2f}")
+    print(f"  参考: 真の応答確率を知っている場合の上限: {np.nanmean(aucs_top):.2f}")
+
+    single, pooled = np.array(single), np.array(pooled)
+    ok = ~np.isnan(single[:, 0])
+    q = lambda a: np.percentile(a, [25, 50, 75]).round(2)
+    print("\n[束ねの効果: R の振動モード（真値 0.15 Hz, 時定数 8 s）]")
+    print(f"  1区間ずつ ({ok.sum()} 区間): 周波数 四分位 {q(single[ok, 0])} Hz, "
+          f"時定数 四分位 {q(single[ok, 1])} s, 成長と推定 {np.mean(single[ok, 1] < 0):.0%}")
+    print(f"  束ねる ({len(pooled)} 本): 周波数 四分位 {q(pooled[:, 0])} Hz, "
+          f"時定数 四分位 {q(pooled[:, 1])} s, 成長と推定 {np.mean(pooled[:, 1] < 0):.0%}")
+
+
+def demo(out="dmdc_trials_demo.png"):
+    D, res = run(0)
+    print("試行ごとの判定（合成データ1本, 80試行）")
+    for t in KINDS:
+        m = D["truth"] == t
+        hit = np.sum(res["types"][m] == t)
+        print(f"  {t:8s}: {m.sum():3d} 試行中 {hit:3d} 試行を正しく判定")
+    print(f"  偽試行 {len(res['sham_types'])} 回中、ignore 以外と判定: "
+          f"{np.sum(res['sham_types'] != 'ignore')} 回")
+    print(f"刺激直前の状態から応答を予測するAUC: "
+          f"{context_auc(res, D['onsets'], D['truth'] != 'ignore'):.2f}")
+    for key, name in [("all", "全試行"), ("likely", "応答しそうな半分"), ("unlikely", "無視しそうな半分")]:
+        lr, df, pv = res["granger"][key]
+        print(f"グレンジャー因果（{name}）: 尤度比 {lr:.0f} (自由度 {df}), p = {pv:.2g}")
+    plot_demo(D, res, out)
+    print(f"図を保存: {out}")
+
+
+def plot_demo(D, res, out):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib import font_manager
+
+    jp = [f.name for f in font_manager.fontManager.ttflist if "Sans CJK JP" in f.name]
+    if jp:
+        plt.rcParams["font.family"] = jp[0]
+    ink, muted, grid, surface = "#0b0b0b", "#52514e", "#e4e3df", "#fcfcfb"
+    n_run = int(2 * FS)                            # 直近2秒の窓で残差をベクトル平均する
+
+    def running(Ew):
+        out = np.full(Ew.shape[1], np.nan)
+        for t in range(n_run + DELAYS, Ew.shape[1]):
+            out[t] = coherent(Ew, t - n_run + 1, t + 1)
+        return out
+
+    series = [("F モデルの残差", running(res["eF"]), "#2a78d6", "-"),
+              ("R モデルの残差", running(res["eR"]), "#eb6834", (0, (5, 2))),
+              ("部分空間の外の成分", res["off"], "#1baf7a", (0, (1, 1.5)))]
+    names = {"ignore": "無視", "kick": "振幅だけ動く", "switch": "既存の状態へ切り替わる",
+             "new": "新しいモードが現れる"}
+    lags = np.arange(-int(5 * FS), int(14 * FS))
+    # 各スコアを、刺激前5秒の平均が1になるように揃える（全試行の平均）
+    pre = {n: np.nanmean([s[k0 + lags[0]: k0] for k0 in D["onsets"]]) for n, s, _, _ in series}
+
+    fig, ax = plt.subplots(1, 4, figsize=(12, 3.5), sharey=True, facecolor=surface)
+    for a, kind in zip(ax, KINDS):
+        on = D["onsets"][D["truth"] == kind]
+        for n, s, col, ls in series:
+            m = np.nanmean([s[k0 + lags] for k0 in on], axis=0) / pre[n]
+            a.plot(lags / FS, m, color=col, lw=2, ls=ls, label=n)
+        a.axvline(0, color=muted, lw=1)
+        a.axhline(1, color=grid, lw=1, zorder=0)
+        a.set_title(f"{names[kind]}（{len(on)}試行）", color=ink, fontsize=11, loc="left")
+        a.set_xlabel("刺激からの時間 [s]", color=muted)
+        a.set_facecolor(surface)
+        a.tick_params(colors=muted, length=3)
+        for side in ("top", "right"):
+            a.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            a.spines[side].set_color(grid)
+    ax[0].set_ylabel("スコア（刺激前を1とする）", color=muted)
+    ax[0].legend(loc="upper left", fontsize=9, frameon=False, labelcolor=ink)
+    fig.tight_layout()
+    fig.savefig(out, dpi=160, facecolor=surface)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--trials", type=int, default=0, help="乱数を変えて集計する回数")
+    p.add_argument("--strength", type=float, default=1.0, help="kick と new の応答の大きさ")
+    p.add_argument("--delays", type=int, default=DELAYS,
+                   help="時間遅れの段数（Hankel-DMD）。1 なら埋め込みなしの通常のDMD")
+    args = p.parse_args()
+    if args.trials:
+        trials(args.trials, d=args.delays, strength=args.strength)
+    else:
+        demo()
