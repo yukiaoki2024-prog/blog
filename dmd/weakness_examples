@@ -1,0 +1,46 @@
+"""6章「DMDが苦手なデータ」の数値例。 python weakness_examples.py"""
+import numpy as np
+
+def dmd(X, Y, r):
+    U, s, Vh = np.linalg.svd(X, full_matrices=False)
+    U, s, V = U[:, :r], s[:r], Vh[:r].conj().T
+    lam, W = np.linalg.eig(U.conj().T @ Y @ V / s)
+    return lam, Y @ V / s @ W
+
+def recon(D, r):
+    lam, Phi = dmd(D[:, :-1], D[:, 1:], r)
+    b = np.linalg.pinv(Phi) @ D[:, 0]
+    R = (Phi * b) @ (lam[:, None] ** np.arange(D.shape[1]))
+    return np.linalg.norm(R - D) / np.linalg.norm(D), lam
+
+def delay(D, d):
+    T = D.shape[1]
+    return np.vstack([D[:, d-1-i:T-i] for i in range(d)])
+
+x = np.linspace(-10, 10, 50); t = np.linspace(0, 10, 100)
+Xm, Tm = np.meshgrid(x, t)
+
+print("=== 1. 移動するガウス（並進） ===")
+D = np.exp(-((Xm - Tm + 5) / 2) ** 2).T
+s = np.linalg.svd(D[:, :-1], compute_uv=False)
+e = np.cumsum(s**2) / np.sum(s**2)
+print("singular values:", (s[:12] / s[0]).round(3))
+print("rank for 99% energy:", np.searchsorted(e, 0.99) + 1, " 99.9%:", np.searchsorted(e, 0.999) + 1)
+for r in (1, 2, 4, 6, 8, 10, 15):
+    print(f"  r={r:2d}: relative reconstruction error {recon(D, r)[0]:.3f}")
+# 動く座標系に乗る（中心を差し引く）と1モード
+Dm = np.exp(-((Xm + 5) / 2) ** 2).T  # 移動を除いた後の形
+print("  after removing the shift: rank-1 error", round(recon(Dm, 1)[0], 3))
+
+print("\n=== 2. 現れて消えるガウス（過渡） ===")
+D2 = (np.exp(-(Xm / 4) ** 2) * np.exp(-((Tm - 5) / 2) ** 2)).T
+s2 = np.linalg.svd(D2[:, :-1], compute_uv=False)
+print("singular values:", (s2[:4] / s2[0]).round(4), "-> 空間的にはランク1")
+err, lam = recon(D2, 1)
+print(f"  r=1: lambda={lam[0].real:.4f}, error {err:.3f}")
+# 時間方向の形 exp(-((t-5)/2)^2) は単一の指数関数では書けない
+for d in (5, 10, 20):
+    H = delay(D2, d)
+    for r in (2, 4, 8):
+        errh, _ = recon(H, r)
+        print(f"  delays={d:2d}, r={r}: error {errh:.3f}")
